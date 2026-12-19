@@ -2,8 +2,6 @@
 
 [English](README.md) | [Русский](README-ru.md)
 
-**Лицензия.** Распространяется под лицензией GNU General Public License v3.0 или более поздней версии ([LICENSE](LICENSE)). Для частей, принадлежащих автору проекта, по запросу доступны альтернативные или коммерческие условия лицензирования — свяжитесь с [gimgiwer](https://github.com/gimgiwer).
-
 ---
 
 ## Русский
@@ -101,3 +99,7 @@ python3 -m py_compile codex-desktop-patcher
 ruff check codex-desktop-patcher tests
 pytest -v
 ```
+
+### Лицензия
+
+**Лицензия.** Распространяется под лицензией GNU General Public License v3.0 или более поздней версии ([LICENSE](LICENSE)). Для частей, принадлежащих автору проекта, по запросу доступны альтернативные или коммерческие условия лицензирования — свяжитесь с [gimgiwer](https://github.com/gimgiwer).
