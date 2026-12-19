@@ -299,6 +299,62 @@ def test_refuses_unsupported_corrupt_and_invalid_url(tmp_path: Path) -> None:
     assert url_run.returncode != 0
 
 
+def test_handles_duplicate_payloads_and_checks_all_entries(tmp_path: Path) -> None:
+    res_dir = tmp_path / "resources"
+    bak_dir = tmp_path / "backups"
+    files = _webview_fixtures()
+    files["assets/duplicate.js"] = files["assets/big.js"]
+    files["assets/unrelated.js"] = b"integrity sentinel"
+    files["assets/empty.js"] = b""
+    _write_resources(res_dir, files, _app_fixtures())
+
+    run = _run_cli("apply", "--resources-dir", str(res_dir), "--backup-dir", str(bak_dir))
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "webview.asar: status=PATCHED integrity=OK" in run.stdout
+
+    # A file outside the patch set must still make the integrity check fail.
+    webview = res_dir / "webview.asar"
+    raw = bytearray(webview.read_bytes())
+    marker = raw.find(b"unrelated.js")
+    assert marker != -1
+    payload_start = raw.find(b"integrity sentinel", marker)
+    assert payload_start != -1
+    raw[payload_start] ^= 1
+    webview.write_bytes(raw)
+    check = _run_cli("check", "--resources-dir", str(res_dir))
+    assert check.returncode != 0
+    assert "webview.asar: status=PATCHED_BAD_INTEGRITY integrity=FAIL" in check.stdout
+
+
+def test_apply_rolls_back_first_archive_if_second_write_fails(tmp_path: Path, monkeypatch) -> None:
+    mod = _load_patcher()
+    res_dir = tmp_path / "resources"
+    bak_dir = tmp_path / "backups"
+    _write_resources(res_dir, _webview_fixtures(), _app_fixtures())
+    original_webview = (res_dir / "webview.asar").read_bytes()
+    original_atomic_write = mod.atomic_write_bytes
+
+    def fail_on_app(dest: Path, content: bytes, mode: int) -> None:
+        if dest.name == "app.asar":
+            raise OSError("simulated second archive failure")
+        original_atomic_write(dest, content, mode)
+
+    monkeypatch.setattr(mod, "atomic_write_bytes", fail_on_app)
+    args = type("Args", (), {
+        "resources_dir": str(res_dir),
+        "backup_dir": str(bak_dir),
+        "transcribe_url": mod.DEFAULT_TRANSCRIBE_URL,
+        "keep_backups": 1,
+    })()
+    try:
+        mod.cmd_apply(args)
+    except OSError as exc:
+        assert "simulated" in str(exc)
+    else:
+        raise AssertionError("apply unexpectedly succeeded")
+    assert (res_dir / "webview.asar").read_bytes() == original_webview
+
+
 def test_default_backup_dir_uses_xdg_state_home_for_non_root(monkeypatch) -> None:
     if os.geteuid() == 0:
         return
@@ -351,4 +407,4 @@ def test_is_codex_desktop_running_and_restart_notice(tmp_path: Path, monkeypatch
 def test_version_flag() -> None:
     res = _run_cli("--version")
     assert res.returncode == 0
-    assert res.stdout.strip() == "codex-desktop-patcher 2026.12.19"
+    assert res.stdout.strip() == "codex-desktop-patcher 2026.12.19.1"

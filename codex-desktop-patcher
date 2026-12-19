@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-__version__ = "2026.12.19"
+__version__ = "2026.12.19.1"
 DEFAULT_RESOURCES_DIR = Path("/usr/lib/chatgpt/resources")
 DEFAULT_TRANSCRIBE_URL = "http://127.0.0.1:2455/backend-api/transcribe"
 
@@ -282,14 +282,14 @@ def verify_entry_integrity(data: bytes, entry: tuple[int, int, str, dict]) -> bo
         computed = [
             hashlib.sha256(blob[i : i + block_size]).hexdigest()
             for i in range(0, len(blob), block_size)
-        ]
+        ] or [hashlib.sha256(b"").hexdigest()]
         if computed != blocks:
             return False
     return True
 
 
 def update_entry_integrity_in_header(
-    hdr_bytes: bytearray, data: bytes, entry: tuple[int, int, str, dict]
+    data: bytes, entry: tuple[int, int, str, dict]
 ) -> None:
     s, e, rel, meta = entry
     integ = meta.get("integrity")
@@ -307,33 +307,22 @@ def update_entry_integrity_in_header(
         [
             hashlib.sha256(blob[i : i + block_size]).hexdigest()
             for i in range(0, len(blob), block_size)
-        ]
+        ] or [hashlib.sha256(b"").hexdigest()]
         if block_size > 0
         else []
     )
     if len(new_blocks) != len(old_blocks):
         raise ValueError(f"Block count mismatch while updating integrity for {rel}")
 
-    # Replace SHA-256 hex strings in-place so the header JSON keeps its exact byte length.
-    old_hash_b = old_hash.encode("ascii")
-    new_hash_b = new_hash.encode("ascii")
-    if hdr_bytes.count(old_hash_b) < 1:
-        raise ValueError(f"Could not locate old integrity hash in header for {rel}")
-    for old_b, new_b in zip(old_blocks, new_blocks):
-        ob = old_b.encode("ascii")
-        nb = new_b.encode("ascii")
-        if len(ob) != 64 or len(nb) != 64:
-            raise ValueError(f"Unexpected block hash length for {rel}")
-        pos = hdr_bytes.find(ob)
-        if pos == -1:
-            raise ValueError(f"Could not locate block hash in header for {rel}")
-        hdr_bytes[pos : pos + 64] = nb
-
-    # Single-block files share the same hex string for hash and blocks[0], so replace remaining.
-    pos = hdr_bytes.find(old_hash_b)
-    while pos != -1:
-        hdr_bytes[pos : pos + 64] = new_hash_b
-        pos = hdr_bytes.find(old_hash_b, pos + 64)
+    # The caller updates the owning metadata object and serializes the whole header.
+    # This function remains as a validation seam for the calculated hashes.
+    if len(new_hash) != len(old_hash) or any(
+        len(old) != 64 or len(new) != 64 for old, new in zip(old_blocks, new_blocks)
+    ):
+        raise ValueError(f"Unexpected integrity hash length for {rel}")
+    integ["hash"] = new_hash
+    if old_blocks:
+        integ["blocks"] = new_blocks
 
 
 def scan_asar(asar_path: Path, transcribe_url: str | None = None) -> dict:
@@ -380,7 +369,7 @@ def scan_asar(asar_path: Path, transcribe_url: str | None = None) -> dict:
             }
         )
 
-    integrity_ok = all(verify_entry_integrity(data, ent) for ent in affected_entries.values())
+    integrity_ok = all(verify_entry_integrity(data, ent) for ent in entries)
     total_unpatched = sum(len(r["unpatched"]) for r in gate_results)
     total_patched = sum(len(r["patched"]) for r in gate_results)
     total_repatch = sum(len(r["repatch"]) for r in gate_results)
@@ -519,8 +508,8 @@ def prune_old_backups(backup_dir: Path, asar_name: str, keep: int) -> list[Path]
 
 def patch_one_asar(res: dict, transcribe_url: str = DEFAULT_TRANSCRIBE_URL) -> bytes:
     buf = bytearray(res["data"])
-    _ph, str_len, _do, _hdr, _entries = parse_asar(bytes(buf))
-    hdr_bytes = bytearray(buf[16 : 16 + str_len])
+    _ph, str_len, _do, hdr, current_entries = parse_asar(bytes(buf))
+    current_by_rel = {entry[2]: entry for entry in current_entries}
 
     touched_entries: dict[str, tuple[int, int, str, dict]] = {}
     for g in res["gates"]:
@@ -550,9 +539,10 @@ def patch_one_asar(res: dict, transcribe_url: str = DEFAULT_TRANSCRIBE_URL) -> b
     if not touched_entries:
         return bytes(buf)
 
-    for entry in touched_entries.values():
-        update_entry_integrity_in_header(hdr_bytes, bytes(buf), entry)
+    for rel in touched_entries:
+        update_entry_integrity_in_header(bytes(buf), current_by_rel[rel])
 
+    hdr_bytes = json.dumps(hdr, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(hdr_bytes) != str_len:
         raise RuntimeError("ASAR header byte length changed unexpectedly")
 
@@ -606,6 +596,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 0
 
     changed = False
+    planned: list[tuple[dict, bytes, Path | None, bytes]] = []
     for res in scans:
         if res["status"] == "PATCHED":
             for old in prune_old_backups(backup_dir, res["path"].name, args.keep_backups):
@@ -630,19 +621,36 @@ def cmd_apply(args: argparse.Namespace) -> int:
         patched = patch_one_asar(res, transcribe_url=transcribe_url)
         if len(patched) != res["size"]:
             raise RuntimeError(f"Patched size mismatch for {res['path'].name}")
-        atomic_write_bytes(res["path"], patched, orig_mode)
-        post = scan_asar(res["path"], transcribe_url=transcribe_url)
-        print_scan(post)
+        planned.append((res, patched, bpath, res["data"]))
+
+    # Build and validate every archive before replacing either one on disk.
+    for res, patched, _bpath, _original in planned:
+        with tempfile.TemporaryDirectory(prefix="cdfp-", dir=res["path"].parent) as tmp_dir:
+            candidate = Path(tmp_dir) / res["path"].name
+            candidate.write_bytes(patched)
+            post = scan_asar(candidate, transcribe_url=transcribe_url)
         if post["status"] != "PATCHED" or not post["integrity_ok"]:
-            restore_hint = f"restore from {bpath}" if bpath is not None else "no backup available"
-            print(
-                f"ERROR: post-patch check failed for {res['path']}; {restore_hint}",
-                file=sys.stderr,
-            )
-            return 1
-        changed = True
-        for old in prune_old_backups(backup_dir, res["path"].name, args.keep_backups):
-            print(f"Pruned old backup: {old}")
+            raise RuntimeError(f"pre-commit post-patch check failed for {res['path']}")
+
+    written: list[tuple[dict, Path | None, bytes]] = []
+    try:
+        for res, patched, bpath, original in planned:
+            orig_mode = os.stat(res["path"]).st_mode & 0o777
+            atomic_write_bytes(res["path"], patched, orig_mode)
+            written.append((res, bpath, original))
+            post = scan_asar(res["path"], transcribe_url=transcribe_url)
+            print_scan(post)
+            if post["status"] != "PATCHED" or not post["integrity_ok"]:
+                raise RuntimeError(f"post-patch check failed for {res['path']}")
+            changed = True
+            for old in prune_old_backups(backup_dir, res["path"].name, args.keep_backups):
+                print(f"Pruned old backup: {old}")
+    except Exception:
+        for res, bpath, original in reversed(written):
+            rollback = bpath.read_bytes() if bpath is not None and bpath.exists() else original
+            orig_mode = os.stat(res["path"]).st_mode & 0o777
+            atomic_write_bytes(res["path"], rollback, orig_mode)
+        raise
     if changed and is_codex_desktop_running(resources):
         print("Note: Codex Desktop is running; restart it to load the patched ASARs.")
     return 0
