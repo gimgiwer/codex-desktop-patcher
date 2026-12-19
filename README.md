@@ -51,6 +51,14 @@ When `requires_openai_auth = false` is configured for `codex-lb`, Codex Desktop 
 
 ### Install
 
+On Arch Linux, install from the AUR (this installs `/usr/bin/codex-desktop-patcher` and enables the `pacman` hook in `/usr/share/libalpm/hooks/95-codex-desktop-patcher.hook` automatically):
+
+```bash
+paru -S codex-desktop-patcher
+```
+
+On other distributions (or to install manually):
+
 ```bash
 sudo install -Dm 0755 codex-desktop-patcher /usr/local/bin/codex-desktop-patcher
 ```
@@ -141,6 +149,14 @@ pytest -v
 - Запущенный `codex-lb` с `prohibitFastMode = false` и доступным `POST /backend-api/transcribe`.
 
 ### Установка
+
+На Arch Linux ставится из AUR (пакет сразу ставит `/usr/bin/codex-desktop-patcher` и включает `pacman`-хук в `/usr/share/libalpm/hooks/95-codex-desktop-patcher.hook`):
+
+```bash
+paru -S codex-desktop-patcher
+```
+
+На других дистрибутивах (или вручную):
 
 ```bash
 sudo install -Dm 0755 codex-desktop-patcher /usr/local/bin/codex-desktop-patcher
