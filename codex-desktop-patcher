@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 gimgiwer
+"""Unlock Fast/Speed mode and composer dictation in Linux Codex Desktop ASAR bundles.
+
+Patches the authMethod/account-type gates in-place with exact byte-length
+replacements, routes /transcribe to codex-lb, and updates the embedded SHA-256
+integrity hashes inside the ASAR header without changing file or header sizes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_RESOURCES_DIR = Path("/usr/lib/chatgpt/resources")
+DEFAULT_TRANSCRIBE_URL = "http://127.0.0.1:2455/backend-api/transcribe"
+
+
+def default_backup_dir() -> Path:
+    if os.geteuid() == 0:
+        return Path("/var/lib/codex-desktop-patcher/backups")
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    return base / "codex-desktop-patcher" / "backups"
+
+MARKER = b"/*cdfp:"
+TARGET_ASARS = ("webview.asar", "app.asar")
+
+
+def _validate_transcribe_url(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("transcribe URL must start with http:// or https://")
+    if any(ch in url for ch in ('"', "'", "`", " ", "\t", "\r", "\n", "\\")):
+        raise ValueError("transcribe URL contains invalid characters")
+    url.encode("ascii")
+    return url
+
+
+def _render_dictation_transcribe(
+    match: re.Match[bytes], transcribe_url: str
+) -> tuple[bytes, bytes]:
+    url = _validate_transcribe_url(transcribe_url)
+    body_var = match.group(1).decode("ascii")
+    boundary_var = match.group(2).decode("ascii")
+    opts_var = match.group(4).decode("ascii")
+    prefix = (
+        f'fetch("{url}",{{method:"POST",body:{body_var},'
+        f'headers:{{"Content-Type":`multipart/form-data; boundary=${{{boundary_var}}}`}},'
+        f"signal:{opts_var}.signal,retry:!1}})/*cdfp:tr"
+    ).encode("ascii")
+    return prefix, b"*/"
+
+
+def _render_dictation_transcribe_patched(
+    match: re.Match[bytes], transcribe_url: str
+) -> tuple[bytes, bytes]:
+    url = _validate_transcribe_url(transcribe_url)
+    body_var = match.group(2).decode("ascii")
+    boundary_var = match.group(3).decode("ascii")
+    opts_var = match.group(4).decode("ascii")
+    prefix = (
+        f'fetch("{url}",{{method:"POST",body:{body_var},'
+        f'headers:{{"Content-Type":`multipart/form-data; boundary=${{{boundary_var}}}`}},'
+        f"signal:{opts_var}.signal,retry:!1}})/*cdfp:tr"
+    ).encode("ascii")
+    return prefix, b"*/"
+
+
+def _dictation_transcribe_wants_repatch(
+    match: re.Match[bytes], transcribe_url: str
+) -> bool:
+    return match.group(1).decode("ascii") != _validate_transcribe_url(transcribe_url)
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    name: str
+    asar: str
+    unpatched: re.Pattern[bytes]
+    patched: re.Pattern[bytes]
+    prefix: bytes
+    suffix: bytes
+    min_expected: int
+    context_hint: bytes | None = None
+    render: Callable[[re.Match[bytes], str], tuple[bytes, bytes]] | None = None
+    wants_repatch: Callable[[re.Match[bytes], str], bool] | None = None
+    render_patched: Callable[[re.Match[bytes], str], tuple[bytes, bytes]] | None = None
+
+
+GATES: tuple[GateSpec, ...] = (
+    GateSpec(
+        name="ui-access",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'return"chatgpt"===([A-Za-z_$][\w$]*)\|\|"personalAccessToken"===\1(?:\|\|"[A-Za-z]\w*"===\1)*'
+        ),
+        patched=re.compile(rb"return!0/\*cdfp:ui-access[^*]*\*/"),
+        prefix=b"return!0/*cdfp:ui-access",
+        suffix=b"*/",
+        min_expected=1,
+    ),
+    GateSpec(
+        name="request-access",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'if\("chatgpt"!==([A-Za-z_$][\w$]*)&&"personalAccessToken"!==\1(?:&&"[A-Za-z]\w*"!==\1)*\)return null;'
+        ),
+        patched=re.compile(rb"if\(!1/\*cdfp:request-access[^*]*\*\/\)return null;"),
+        prefix=b"if(!1/*cdfp:request-access",
+        suffix=b"*/)return null;",
+        min_expected=1,
+    ),
+    GateSpec(
+        name="queue-default-access",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'return ([A-Za-z_$][\w$]*)\.account\?\.type==="chatgpt"\|\|\1\.account\?\.type==="amazonBedrock"(?:\|\|\1\.account\?\.type==="[A-Za-z]\w*")*'
+        ),
+        patched=re.compile(rb"return!0/\*cdfp:queue-default-access[^*]*\*/"),
+        prefix=b"return!0/*cdfp:queue-default-access",
+        suffix=b"*/",
+        min_expected=1,
+        context_hint=b"isUsingCopilotInference",
+    ),
+    GateSpec(
+        name="queue-explicit-access",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'return ([A-Za-z_$][\w$]*)\?\.type==="chatgpt"\|\|\1\?\.type==="amazonBedrock"(?:\|\|\1\?\.type==="[A-Za-z]\w*")*\?'
+        ),
+        patched=re.compile(rb"return!0/\*cdfp:queue-explicit-access[^*]*\*/\?"),
+        prefix=b"return!0/*cdfp:queue-explicit-access",
+        suffix=b"*/?",
+        min_expected=1,
+        context_hint=b"serviceTier",
+    ),
+    GateSpec(
+        name="dictation-access",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'let ([A-Za-z_$][\w$]*)=e\(([A-Za-z_$][\w$]*)\.d,"4100906017"\),([A-Za-z_$][\w$]*)=e\(\2\.J,"4100906017"\),\{authLoading:([A-Za-z_$][\w$]*),authMethod:([A-Za-z_$][\w$]*)\}=e\(([A-Za-z_$][\w$]*)\.P\),([A-Za-z_$][\w$]*)=\4\|\|\1;return\{isLoading:\7,isError:!1,isCapable:!\7&&\3&&"chatgpt"===\5\}'
+        ),
+        patched=re.compile(
+            rb"return\{isLoading:!1,isError:!1,isCapable:!0\}/\*cdfp:dictation-access[^*]*\*/"
+        ),
+        prefix=b"return{isLoading:!1,isError:!1,isCapable:!0}/*cdfp:dictation-access",
+        suffix=b"*/",
+        min_expected=1,
+    ),
+    GateSpec(
+        name="dictation-transcribe",
+        asar="webview.asar",
+        unpatched=re.compile(
+            rb'fetch\("/transcribe",\{method:"POST",body:([A-Za-z_$][\w$]*),headers:\{"Content-Type":`multipart/form-data; boundary=\$\{([A-Za-z_$][\w$]*)\}`,\.\.\.([A-Za-z_$][\w$]*)\.J\(\)\},signal:([A-Za-z_$][\w$]*)\.signal,expectedIdentity:\4\.expectedIdentity,retry:!1\}\)'
+        ),
+        patched=re.compile(
+            rb'fetch\("(https?://[^"]+)",\{method:"POST",body:([A-Za-z_$][\w$]*),headers:\{"Content-Type":`multipart/form-data; boundary=\$\{([A-Za-z_$][\w$]*)\}`\},signal:([A-Za-z_$][\w$]*)\.signal,retry:!1\}\)/\*cdfp:tr[^*]*\*/'
+        ),
+        prefix=b"",
+        suffix=b"*/",
+        min_expected=3,
+        render=_render_dictation_transcribe,
+        wants_repatch=_dictation_transcribe_wants_repatch,
+        render_patched=_render_dictation_transcribe_patched,
+    ),
+    GateSpec(
+        name="queue-default-access",
+        asar="app.asar",
+        unpatched=re.compile(
+            rb'return ([A-Za-z_$][\w$]*)\.account\?\.type==="chatgpt"\|\|\1\.account\?\.type==="amazonBedrock"(?:\|\|\1\.account\?\.type==="[A-Za-z]\w*")*'
+        ),
+        patched=re.compile(rb"return!0/\*cdfp:queue-default-access[^*]*\*/"),
+        prefix=b"return!0/*cdfp:queue-default-access",
+        suffix=b"*/",
+        min_expected=1,
+        context_hint=b"isUsingCopilotInference",
+    ),
+    GateSpec(
+        name="queue-explicit-access",
+        asar="app.asar",
+        unpatched=re.compile(
+            rb'return ([A-Za-z_$][\w$]*)\?\.type==="chatgpt"\|\|\1\?\.type==="amazonBedrock"(?:\|\|\1\?\.type==="[A-Za-z]\w*")*\?'
+        ),
+        patched=re.compile(rb"return!0/\*cdfp:queue-explicit-access[^*]*\*/\?"),
+        prefix=b"return!0/*cdfp:queue-explicit-access",
+        suffix=b"*/?",
+        min_expected=1,
+        context_hint=b"serviceTier",
+    ),
+)
+
+
+def make_same_length_replacement(
+    spec: GateSpec,
+    target_len: int,
+    match: re.Match[bytes] | None = None,
+    transcribe_url: str = DEFAULT_TRANSCRIBE_URL,
+) -> bytes:
+    if spec.render is not None:
+        if match is None:
+            raise ValueError(f"Gate {spec.name} requires regex match to render replacement")
+        prefix, suffix = spec.render(match, transcribe_url)
+    else:
+        prefix, suffix = spec.prefix, spec.suffix
+    pad_len = target_len - len(prefix) - len(suffix)
+    if pad_len < 0:
+        raise ValueError(
+            f"Gate {spec.name} matched {target_len} bytes, shorter than marker "
+            f"({len(prefix) + len(suffix)} bytes)"
+        )
+    # Keep comment syntax safe by padding only with ASCII spaces.
+    return prefix + (b" " * pad_len) + suffix
+
+
+def parse_asar(data: bytes) -> tuple[int, int, int, dict, list[tuple[int, int, str, dict]]]:
+    if len(data) < 16:
+        raise ValueError("File too small to be an ASAR archive")
+    pickle_hdr_size, _obj_size, str_len = struct.unpack("<III", data[4:16])
+    data_offset = 8 + pickle_hdr_size
+    if 16 + str_len > len(data) or data_offset > len(data):
+        raise ValueError("Invalid ASAR header sizes")
+    hdr_json = data[16 : 16 + str_len]
+    hdr = json.loads(hdr_json.decode("utf-8"))
+
+    entries: list[tuple[int, int, str, dict]] = []
+
+    def walk(node: dict, prefix: str = "") -> None:
+        for key, val in node.get("files", {}).items():
+            rel = f"{prefix}/{key}" if prefix else key
+            if isinstance(val, dict) and "files" in val:
+                walk(val, rel)
+            elif isinstance(val, dict) and "offset" in val and "size" in val:
+                start = data_offset + int(val["offset"])
+                end = start + int(val["size"])
+                entries.append((start, end, rel, val))
+
+    walk(hdr)
+    entries.sort(key=lambda item: item[0])
+    return pickle_hdr_size, str_len, data_offset, hdr, entries
+
+
+def find_owner(
+    entries: list[tuple[int, int, str, dict]], pos: int
+) -> tuple[int, int, str, dict] | None:
+    lo, hi = 0, len(entries) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        s, e, _rel, _meta = entries[mid]
+        if pos < s:
+            hi = mid - 1
+        elif pos >= e:
+            lo = mid + 1
+        else:
+            return entries[mid]
+    return None
+
+
+def verify_entry_integrity(data: bytes, entry: tuple[int, int, str, dict]) -> bool:
+    s, e, _rel, meta = entry
+    integ = meta.get("integrity")
+    if not isinstance(integ, dict):
+        return True
+    blob = data[s:e]
+    expected_hash = integ.get("hash")
+    if expected_hash and hashlib.sha256(blob).hexdigest() != expected_hash:
+        return False
+    block_size = int(integ.get("blockSize") or 0)
+    blocks = integ.get("blocks")
+    if block_size > 0 and isinstance(blocks, list):
+        computed = [
+            hashlib.sha256(blob[i : i + block_size]).hexdigest()
+            for i in range(0, len(blob), block_size)
+        ]
+        if computed != blocks:
+            return False
+    return True
+
+
+def update_entry_integrity_in_header(
+    hdr_bytes: bytearray, data: bytes, entry: tuple[int, int, str, dict]
+) -> None:
+    s, e, rel, meta = entry
+    integ = meta.get("integrity")
+    if not isinstance(integ, dict):
+        return
+    blob = data[s:e]
+    new_hash = hashlib.sha256(blob).hexdigest()
+    old_hash = integ.get("hash", "")
+    if len(old_hash) != 64:
+        raise ValueError(f"Unexpected hash length in ASAR header for {rel}")
+
+    block_size = int(integ.get("blockSize") or 0)
+    old_blocks = integ.get("blocks") or []
+    new_blocks = (
+        [
+            hashlib.sha256(blob[i : i + block_size]).hexdigest()
+            for i in range(0, len(blob), block_size)
+        ]
+        if block_size > 0
+        else []
+    )
+    if len(new_blocks) != len(old_blocks):
+        raise ValueError(f"Block count mismatch while updating integrity for {rel}")
+
+    # Replace SHA-256 hex strings in-place so the header JSON keeps its exact byte length.
+    old_hash_b = old_hash.encode("ascii")
+    new_hash_b = new_hash.encode("ascii")
+    if hdr_bytes.count(old_hash_b) < 1:
+        raise ValueError(f"Could not locate old integrity hash in header for {rel}")
+    for old_b, new_b in zip(old_blocks, new_blocks):
+        ob = old_b.encode("ascii")
+        nb = new_b.encode("ascii")
+        if len(ob) != 64 or len(nb) != 64:
+            raise ValueError(f"Unexpected block hash length for {rel}")
+        pos = hdr_bytes.find(ob)
+        if pos == -1:
+            raise ValueError(f"Could not locate block hash in header for {rel}")
+        hdr_bytes[pos : pos + 64] = nb
+
+    # Single-block files share the same hex string for hash and blocks[0], so replace remaining.
+    pos = hdr_bytes.find(old_hash_b)
+    while pos != -1:
+        hdr_bytes[pos : pos + 64] = new_hash_b
+        pos = hdr_bytes.find(old_hash_b, pos + 64)
+
+
+def scan_asar(asar_path: Path, transcribe_url: str | None = None) -> dict:
+    data = asar_path.read_bytes()
+    _ph, str_len, _do, _hdr, entries = parse_asar(data)
+    specs = [g for g in GATES if g.asar == asar_path.name]
+    gate_results: list[dict] = []
+    affected_entries: dict[str, tuple[int, int, str, dict]] = {}
+
+    for spec in specs:
+        unpatched_hits = []
+        for m in spec.unpatched.finditer(data):
+            if spec.context_hint is not None:
+                ctx = data[max(0, m.start() - 320) : min(len(data), m.end() + 320)]
+                if spec.context_hint not in ctx:
+                    continue
+            owner = find_owner(entries, m.start())
+            if owner is None:
+                continue
+            unpatched_hits.append((m.start(), m.end(), owner, m))
+            affected_entries[owner[2]] = owner
+
+        patched_hits = []
+        repatch_hits = []
+        for m in spec.patched.finditer(data):
+            owner = find_owner(entries, m.start())
+            if owner is None:
+                continue
+            patched_hits.append((m.start(), m.end(), owner))
+            if (
+                transcribe_url is not None
+                and spec.wants_repatch is not None
+                and spec.wants_repatch(m, transcribe_url)
+            ):
+                repatch_hits.append((m.start(), m.end(), owner, m))
+            affected_entries[owner[2]] = owner
+
+        gate_results.append(
+            {
+                "spec": spec,
+                "unpatched": unpatched_hits,
+                "patched": patched_hits,
+                "repatch": repatch_hits,
+            }
+        )
+
+    integrity_ok = all(verify_entry_integrity(data, ent) for ent in affected_entries.values())
+    total_unpatched = sum(len(r["unpatched"]) for r in gate_results)
+    total_patched = sum(len(r["patched"]) for r in gate_results)
+    total_repatch = sum(len(r["repatch"]) for r in gate_results)
+    all_seen = all(
+        (len(r["unpatched"]) + len(r["patched"])) >= r["spec"].min_expected
+        for r in gate_results
+    )
+
+    if not all_seen:
+        status = "UNSUPPORTED"
+    elif total_unpatched == 0 and total_patched > 0:
+        if not integrity_ok:
+            status = "PATCHED_BAD_INTEGRITY"
+        elif total_repatch > 0:
+            status = "NEEDS_URL_UPDATE"
+        else:
+            status = "PATCHED"
+    elif total_unpatched > 0 and total_patched == 0:
+        status = "UNPATCHED" if integrity_ok else "UNPATCHED_BAD_INTEGRITY"
+    else:
+        status = "PARTIAL"
+
+    return {
+        "path": asar_path,
+        "status": status,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+        "header_str_len": str_len,
+        "integrity_ok": integrity_ok,
+        "gates": gate_results,
+        "affected_entries": affected_entries,
+        "data": data,
+    }
+
+
+def print_scan(res: dict) -> None:
+    print(
+        f"{res['path'].name}: status={res['status']} "
+        f"integrity={'OK' if res['integrity_ok'] else 'FAIL'} "
+        f"size={res['size']} sha256={res['sha256'][:16]}"
+    )
+    for g in res["gates"]:
+        sp = g["spec"]
+        print(
+            f"  - {sp.name}: unpatched={len(g['unpatched'])} patched={len(g['patched'])}"
+        )
+
+
+def atomic_write_bytes(dest: Path, content: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, dest)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    resources = Path(args.resources_dir)
+    exit_code = 0
+    for name in TARGET_ASARS:
+        p = resources / name
+        if not p.is_file():
+            print(f"{name}: MISSING ({p})")
+            exit_code = 1
+            continue
+        res = scan_asar(p)
+        print_scan(res)
+        if res["status"] not in ("UNPATCHED", "PATCHED") or not res["integrity_ok"]:
+            exit_code = 1
+    return exit_code
+
+
+def backup_original(asar_path: Path, backup_dir: Path, sha256: str) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    short = sha256[:12]
+    bpath = backup_dir / f"{asar_path.name}.{short}.orig"
+    if not bpath.exists():
+        shutil.copy2(asar_path, bpath)
+    latest_link = backup_dir / f"{asar_path.name}.latest"
+    tmp_link = backup_dir / f".{asar_path.name}.latest.tmp"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    tmp_link.symlink_to(bpath.name)
+    os.replace(tmp_link, latest_link)
+    return bpath
+
+
+def prune_old_backups(backup_dir: Path, asar_name: str, keep: int) -> list[Path]:
+    if keep <= 0 or not backup_dir.is_dir():
+        return []
+    protected: set[str] = set()
+    latest_link = backup_dir / f"{asar_name}.latest"
+    if latest_link.is_symlink():
+        protected.add(os.readlink(latest_link))
+    elif latest_link.exists():
+        protected.add(latest_link.name)
+
+    candidates = [
+        p
+        for p in backup_dir.glob(f"{asar_name}.*.orig")
+        if p.is_file() and not p.is_symlink()
+    ]
+    candidates.sort(key=lambda p: (p.name not in protected, -p.stat().st_mtime))
+    removed: list[Path] = []
+    for old in candidates[keep:]:
+        if old.name in protected:
+            continue
+        old.unlink()
+        removed.append(old)
+    return removed
+
+
+def patch_one_asar(res: dict, transcribe_url: str = DEFAULT_TRANSCRIBE_URL) -> bytes:
+    buf = bytearray(res["data"])
+    _ph, str_len, _do, _hdr, _entries = parse_asar(bytes(buf))
+    hdr_bytes = bytearray(buf[16 : 16 + str_len])
+
+    touched_entries: dict[str, tuple[int, int, str, dict]] = {}
+    for g in res["gates"]:
+        spec = g["spec"]
+        for start, end, owner, match in g["unpatched"]:
+            rep = make_same_length_replacement(
+                spec, end - start, match=match, transcribe_url=transcribe_url
+            )
+            if len(rep) != (end - start):
+                raise RuntimeError(f"Replacement length mismatch for {spec.name}")
+            buf[start:end] = rep
+            touched_entries[owner[2]] = owner
+        for start, end, owner, match in g.get("repatch", ()):
+            if spec.render_patched is None:
+                continue
+            prefix, suffix = spec.render_patched(match, transcribe_url)
+            pad_len = (end - start) - len(prefix) - len(suffix)
+            if pad_len < 0:
+                raise ValueError(
+                    f"Gate {spec.name} matched {end - start} bytes, shorter than new URL marker "
+                    f"({len(prefix) + len(suffix)} bytes)"
+                )
+            rep = prefix + (b" " * pad_len) + suffix
+            buf[start:end] = rep
+            touched_entries[owner[2]] = owner
+
+    if not touched_entries:
+        return bytes(buf)
+
+    for entry in touched_entries.values():
+        update_entry_integrity_in_header(hdr_bytes, bytes(buf), entry)
+
+    if len(hdr_bytes) != str_len:
+        raise RuntimeError("ASAR header byte length changed unexpectedly")
+
+    # Sanity-check rewritten header parses cleanly before committing to disk.
+    json.loads(hdr_bytes.decode("utf-8"))
+    buf[16 : 16 + str_len] = hdr_bytes
+
+    # Verify every touched file matches its newly written header hash/blocks.
+    _ph2, _sl2, _do2, _hdr2, entries2 = parse_asar(bytes(buf))
+    by_rel = {ent[2]: ent for ent in entries2}
+    for rel in touched_entries:
+        if not verify_entry_integrity(bytes(buf), by_rel[rel]):
+            raise RuntimeError(f"Post-patch integrity check failed for {rel}")
+
+    return bytes(buf)
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    resources = Path(args.resources_dir)
+    backup_dir = Path(args.backup_dir)
+
+    if not os.access(resources, os.W_OK):
+        print(
+            f"ERROR: no write permission for {resources}. Re-run with sudo or pkexec.",
+            file=sys.stderr,
+        )
+        return 1
+
+    transcribe_url = _validate_transcribe_url(args.transcribe_url)
+    scans = []
+    for name in TARGET_ASARS:
+        p = resources / name
+        if not p.is_file():
+            print(f"ERROR: missing {p}", file=sys.stderr)
+            return 1
+        res = scan_asar(p, transcribe_url=transcribe_url)
+        print_scan(res)
+        if res["status"] == "UNSUPPORTED":
+            print(f"ERROR: unsupported layout in {p}; refusing to patch.", file=sys.stderr)
+            return 1
+        if not res["integrity_ok"]:
+            print(f"ERROR: pre-patch integrity failure in {p}; refusing to patch.", file=sys.stderr)
+            return 1
+        scans.append(res)
+
+    if all(s["status"] == "PATCHED" for s in scans):
+        for s in scans:
+            for old in prune_old_backups(backup_dir, s["path"].name, args.keep_backups):
+                print(f"Pruned old backup: {old}")
+        print("Already patched (no changes needed).")
+        return 0
+
+    for res in scans:
+        if res["status"] == "PATCHED":
+            for old in prune_old_backups(backup_dir, res["path"].name, args.keep_backups):
+                print(f"Pruned old backup: {old}")
+            continue
+        has_existing_patches = any(len(g["patched"]) > 0 for g in res["gates"])
+        latest_link = backup_dir / f"{res['path'].name}.latest"
+        bpath: Path | None = None
+        if not has_existing_patches:
+            bpath = backup_original(res["path"], backup_dir, res["sha256"])
+            print(f"Backup saved: {bpath}")
+        elif latest_link.exists():
+            bpath = latest_link
+            print(f"Updating patched {res['path'].name} in-place; keeping existing backup {latest_link}")
+        else:
+            print(
+                f"WARNING: {res['path'].name} is partially patched and no backup exists at {latest_link}; "
+                "not overwriting backup.",
+                file=sys.stderr,
+            )
+        orig_mode = os.stat(res["path"]).st_mode & 0o777
+        patched = patch_one_asar(res, transcribe_url=transcribe_url)
+        if len(patched) != res["size"]:
+            raise RuntimeError(f"Patched size mismatch for {res['path'].name}")
+        atomic_write_bytes(res["path"], patched, orig_mode)
+        post = scan_asar(res["path"], transcribe_url=transcribe_url)
+        print_scan(post)
+        if post["status"] != "PATCHED" or not post["integrity_ok"]:
+            restore_hint = f"restore from {bpath}" if bpath is not None else "no backup available"
+            print(
+                f"ERROR: post-patch check failed for {res['path']}; {restore_hint}",
+                file=sys.stderr,
+            )
+            return 1
+        for old in prune_old_backups(backup_dir, res["path"].name, args.keep_backups):
+            print(f"Pruned old backup: {old}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    resources = Path(args.resources_dir)
+    backup_dir = Path(args.backup_dir)
+
+    if not os.access(resources, os.W_OK):
+        print(
+            f"ERROR: no write permission for {resources}. Re-run with sudo or pkexec.",
+            file=sys.stderr,
+        )
+        return 1
+
+    restored = 0
+    for name in TARGET_ASARS:
+        latest = backup_dir / f"{name}.latest"
+        if not latest.exists():
+            print(f"{name}: no backup found at {latest}")
+            continue
+        dest = resources / name
+        orig_mode = os.stat(dest).st_mode & 0o777 if dest.exists() else 0o644
+        atomic_write_bytes(dest, latest.read_bytes(), orig_mode)
+        res = scan_asar(dest)
+        print_scan(res)
+        restored += 1
+
+    if restored == 0:
+        print("No backups restored.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="codex-desktop-patcher",
+        description="Check, apply, or restore Fast mode and dictation patches in Codex Desktop ASAR files.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for cmd_name in ("check", "apply", "restore"):
+        sp = sub.add_parser(cmd_name)
+        sp.add_argument(
+            "--resources-dir",
+            default=str(DEFAULT_RESOURCES_DIR),
+            help=f"Codex Desktop resources directory (default: {DEFAULT_RESOURCES_DIR})",
+        )
+        if cmd_name in ("apply", "restore"):
+            backup_dir = default_backup_dir()
+            sp.add_argument(
+                "--backup-dir",
+                default=str(backup_dir),
+                help=f"Backup directory for original ASAR files (default: {backup_dir})",
+            )
+        if cmd_name == "apply":
+            sp.add_argument(
+                "--transcribe-url",
+                default=DEFAULT_TRANSCRIBE_URL,
+                help=f"Local transcription endpoint URL (default: {DEFAULT_TRANSCRIBE_URL})",
+            )
+            sp.add_argument(
+                "--keep-backups",
+                type=int,
+                default=1,
+                help="Number of .orig backups to retain per ASAR file (0 disables pruning; default: 1)",
+            )
+
+    args = parser.parse_args()
+    if args.cmd == "check":
+        return cmd_check(args)
+    if args.cmd == "apply":
+        return cmd_apply(args)
+    if args.cmd == "restore":
+        return cmd_restore(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

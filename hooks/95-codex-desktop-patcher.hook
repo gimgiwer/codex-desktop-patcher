@@ -1,0 +1,11 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/chatgpt/resources/webview.asar
+Target = usr/lib/chatgpt/resources/app.asar
+
+[Action]
+Description = Patching Codex Desktop for Fast mode and codex-lb dictation...
+When = PostTransaction
+Exec = /usr/local/bin/codex-desktop-patcher apply --keep-backups 1
