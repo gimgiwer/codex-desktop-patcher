@@ -305,3 +305,50 @@ def test_default_backup_dir_uses_xdg_state_home_for_non_root(monkeypatch) -> Non
     mod = _load_patcher()
     monkeypatch.setenv("XDG_STATE_HOME", "/tmp/custom-xdg-state")
     assert mod.default_backup_dir() == Path("/tmp/custom-xdg-state/codex-desktop-patcher/backups")
+
+
+def test_is_codex_desktop_running_and_restart_notice(tmp_path: Path, monkeypatch, capsys) -> None:
+    import argparse
+
+    mod = _load_patcher()
+    app_dir = tmp_path / "chatgpt"
+    res_dir = app_dir / "resources"
+    bak_dir = tmp_path / "backups"
+    _write_resources(res_dir, _webview_fixtures(), _app_fixtures())
+
+    proc_dir = tmp_path / "proc"
+    (proc_dir / "100").mkdir(parents=True)
+    (proc_dir / "100" / "exe").symlink_to("/usr/bin/bash")
+    assert not mod.is_codex_desktop_running(res_dir, proc_root=proc_dir)
+
+    (proc_dir / "200").mkdir()
+    (proc_dir / "200" / "exe").symlink_to(app_dir / "ChatGPT")
+    assert mod.is_codex_desktop_running(res_dir, proc_root=proc_dir)
+
+    (proc_dir / "200" / "exe").unlink()
+    (proc_dir / "200" / "exe").symlink_to(f"{app_dir / 'ChatGPT'} (deleted)")
+    assert mod.is_codex_desktop_running(res_dir, proc_root=proc_dir)
+
+    # Without a running process, apply prints no restart note.
+    monkeypatch.setattr(mod, "is_codex_desktop_running", lambda _r: False)
+    args = argparse.Namespace(
+        resources_dir=str(res_dir),
+        backup_dir=str(bak_dir),
+        transcribe_url=mod.DEFAULT_TRANSCRIBE_URL,
+        keep_backups=1,
+    )
+    assert mod.cmd_apply(args) == 0
+    assert "restart it to load" not in capsys.readouterr().out
+
+    # Restore and apply with a simulated running process -> prints restart note.
+    monkeypatch.setattr(mod, "is_codex_desktop_running", lambda _r: True)
+    assert mod.cmd_restore(args) == 0
+    assert "Note: Codex Desktop is running; restart it to load the restored ASARs." in capsys.readouterr().out
+    assert mod.cmd_apply(args) == 0
+    assert "Note: Codex Desktop is running; restart it to load the patched ASARs." in capsys.readouterr().out
+
+
+def test_version_flag() -> None:
+    res = _run_cli("--version")
+    assert res.returncode == 0
+    assert res.stdout.strip() == "codex-desktop-patcher 2026.12.19"
