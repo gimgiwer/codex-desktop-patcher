@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-__version__ = "2026.12.19.1"
+__version__ = "2026.12.19"
 DEFAULT_RESOURCES_DIR = Path("/usr/lib/chatgpt/resources")
 DEFAULT_TRANSCRIBE_URL = "http://127.0.0.1:2455/backend-api/transcribe"
 

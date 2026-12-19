@@ -407,4 +407,4 @@ def test_is_codex_desktop_running_and_restart_notice(tmp_path: Path, monkeypatch
 def test_version_flag() -> None:
     res = _run_cli("--version")
     assert res.returncode == 0
-    assert res.stdout.strip() == "codex-desktop-patcher 2026.12.19.1"
+    assert res.stdout.strip() == "codex-desktop-patcher 2026.12.19"
